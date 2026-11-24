@@ -4,10 +4,17 @@
 package tracetransform
 
 import (
+	"unicode/utf8"
+
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 
 	"go.opentelemetry.io/otel/attribute"
 )
+
+// maxUnsizedLen is the longest attribute list converted one attribute at a
+// time. For shorter lists, counting the values and allocating an array per
+// value type costs more than the separate allocations it saves.
+const maxUnsizedLen = 2
 
 // attrCounts holds exact backing sizes for one attribute list, including
 // nested SLICE/MAP contents. Sizing from actual contents avoids the sparse
@@ -55,19 +62,41 @@ type listStorage struct {
 	bytesIdx  int
 }
 
-func newListStorage(c attrCounts) *listStorage {
-	return &listStorage{
-		kvs:    make([]commonpb.KeyValue, c.kvs),
-		avs:    make([]commonpb.AnyValue, c.avs),
-		arrs:   make([]commonpb.ArrayValue, c.arrs),
-		arrW:   make([]commonpb.AnyValue_ArrayValue, c.arrW),
-		kvls:   make([]commonpb.KeyValueList, c.kvls),
-		kvW:    make([]commonpb.AnyValue_KvlistValue, c.kvW),
-		strs:   make([]commonpb.AnyValue_StringValue, c.strs),
-		bools:  make([]commonpb.AnyValue_BoolValue, c.bools),
-		ints:   make([]commonpb.AnyValue_IntValue, c.ints),
-		floats: make([]commonpb.AnyValue_DoubleValue, c.floats),
-		bytes:  make([]commonpb.AnyValue_BytesValue, c.bytes),
+// init allocates the backing arrays for c. Arrays for value types the list
+// does not contain are left nil, avoiding a runtime call for each.
+func (s *listStorage) init(c attrCounts) {
+	if c.kvs > 0 {
+		s.kvs = make([]commonpb.KeyValue, c.kvs)
+	}
+	if c.avs > 0 {
+		s.avs = make([]commonpb.AnyValue, c.avs)
+	}
+	if c.arrs > 0 {
+		s.arrs = make([]commonpb.ArrayValue, c.arrs)
+	}
+	if c.arrW > 0 {
+		s.arrW = make([]commonpb.AnyValue_ArrayValue, c.arrW)
+	}
+	if c.kvls > 0 {
+		s.kvls = make([]commonpb.KeyValueList, c.kvls)
+	}
+	if c.kvW > 0 {
+		s.kvW = make([]commonpb.AnyValue_KvlistValue, c.kvW)
+	}
+	if c.strs > 0 {
+		s.strs = make([]commonpb.AnyValue_StringValue, c.strs)
+	}
+	if c.bools > 0 {
+		s.bools = make([]commonpb.AnyValue_BoolValue, c.bools)
+	}
+	if c.ints > 0 {
+		s.ints = make([]commonpb.AnyValue_IntValue, c.ints)
+	}
+	if c.floats > 0 {
+		s.floats = make([]commonpb.AnyValue_DoubleValue, c.floats)
+	}
+	if c.bytes > 0 {
+		s.bytes = make([]commonpb.AnyValue_BytesValue, c.bytes)
 	}
 }
 
@@ -81,6 +110,19 @@ func (s *listStorage) allocAV() *commonpb.AnyValue {
 	v := &s.avs[s.avsIdx]
 	s.avsIdx++
 	return v
+}
+
+// setString sets av to str as setString does. A valid string uses a wrapper
+// from s; an invalid one is sent as bytes, leaving its counted wrapper unused.
+func (s *listStorage) setString(av *commonpb.AnyValue, str string) {
+	if !utf8.ValidString(str) {
+		av.Value = &commonpb.AnyValue_BytesValue{BytesValue: []byte(str)}
+		return
+	}
+	w := &s.strs[s.strsIdx]
+	s.strsIdx++
+	w.StringValue = str
+	av.Value = w
 }
 
 func countValue(v attribute.Value, c *attrCounts) {
@@ -153,15 +195,41 @@ func sizedKeyValues(attrs []attribute.KeyValue) []*commonpb.KeyValue {
 	if len(attrs) == 0 {
 		return nil
 	}
-	s := newListStorage(countAttrs(attrs))
+	var s listStorage
+	s.init(countAttrs(attrs))
 	out := make([]*commonpb.KeyValue, 0, len(attrs))
 	for _, kv := range attrs {
-		pbKV := s.allocKV()
-		pbKV.Key = string(kv.Key)
-		pbKV.Value = s.value(kv.Value)
-		out = append(out, pbKV)
+		out = append(out, s.keyValue(kv))
 	}
 	return out
+}
+
+// sizedIterator is sizedKeyValues for an iterator. It counts with a copy of
+// iter, which keeps its position by value, so the attributes are not copied
+// into an intermediate slice.
+func sizedIterator(iter attribute.Iterator) []*commonpb.KeyValue {
+	n := iter.Len()
+	if n == 0 {
+		return nil
+	}
+	c := attrCounts{kvs: n}
+	for counter := iter; counter.Next(); {
+		countValue(counter.Attribute().Value, &c)
+	}
+	var s listStorage
+	s.init(c)
+	out := make([]*commonpb.KeyValue, 0, n)
+	for iter.Next() {
+		out = append(out, s.keyValue(iter.Attribute()))
+	}
+	return out
+}
+
+func (s *listStorage) keyValue(kv attribute.KeyValue) *commonpb.KeyValue {
+	pbKV := s.allocKV()
+	pbKV.Key = validUTF8(string(kv.Key))
+	pbKV.Value = s.value(kv.Value)
+	return pbKV
 }
 
 func (s *listStorage) value(v attribute.Value) *commonpb.AnyValue {
@@ -183,10 +251,7 @@ func (s *listStorage) value(v attribute.Value) *commonpb.AnyValue {
 		w.DoubleValue = v.AsFloat64()
 		av.Value = w
 	case attribute.STRING:
-		w := &s.strs[s.strsIdx]
-		s.strsIdx++
-		w.StringValue = v.AsString()
-		av.Value = w
+		s.setString(av, v.AsString())
 	case attribute.BOOLSLICE:
 		vals := v.AsBoolSlice()
 		converted := make([]*commonpb.AnyValue, len(vals))
@@ -246,10 +311,7 @@ func (s *listStorage) value(v attribute.Value) *commonpb.AnyValue {
 		converted := make([]*commonpb.AnyValue, len(vals))
 		for i, e := range vals {
 			eav := s.allocAV()
-			w := &s.strs[s.strsIdx]
-			s.strsIdx++
-			w.StringValue = e
-			eav.Value = w
+			s.setString(eav, e)
 			converted[i] = eav
 		}
 		arr := &s.arrs[s.arrsIdx]
@@ -281,10 +343,7 @@ func (s *listStorage) value(v attribute.Value) *commonpb.AnyValue {
 		m := v.AsMap()
 		entries := make([]*commonpb.KeyValue, 0, len(m))
 		for _, kv := range m {
-			pbKV := s.allocKV()
-			pbKV.Key = string(kv.Key)
-			pbKV.Value = s.value(kv.Value)
-			entries = append(entries, pbKV)
+			entries = append(entries, s.keyValue(kv))
 		}
 		kvl := &s.kvls[s.kvlsIdx]
 		s.kvlsIdx++
